@@ -19,9 +19,9 @@ A production-ready, multi-user **Shared Google Calendar System** combining:
 
 | Resource | Link |
 |---|---|
-| **Live Web App (Vercel)** | `https://<your-frontend>.vercel.app` *(update after Vercel deploy)* |
-| **Backend API & Swagger Docs** | `https://<your-backend>.vercel.app/docs` |
-| **Remote Streamable HTTP MCP** | `https://<your-backend>.vercel.app/mcp` |
+| **Live Web App (Vercel)** | [https://shared-calender-lyr2.vercel.app](https://shared-calender-lyr2.vercel.app) |
+| **Backend API & Swagger Docs** | [https://shared-calender-seven.vercel.app/docs](https://shared-calender-seven.vercel.app/docs) |
+| **Remote Streamable HTTP MCP** | `https://shared-calender-seven.vercel.app/mcp` |
 | **AI Evaluation & Testing Report** | [`AI_EVALUATION_REPORT.md`](./AI_EVALUATION_REPORT.md) |
 | **AI Skill Workflow Guide** | [`.agents/skills/shared-calendar-scheduler/SKILL.md`](./.agents/skills/shared-calendar-scheduler/SKILL.md) |
 | **Split-Screen Voice Demo Video** | `https://<your-video-link>` *(update after recording)* |
@@ -129,14 +129,12 @@ flowchart LR
 
 ```text
 Shared_Calender/
-├── backend/                             # FastAPI Backend + Remote /mcp (Vercel Project 1)
-│   ├── api/index.py                     # Vercel Python Serverless entrypoint
+├── backend/                             # FastAPI Backend + Remote /mcp (Vercel Project 1 — zero-config app/main.py)
 │   ├── app/                             # main, service, conflict_engine, google_calendar, database, auth, mcp_http, models, config
 │   ├── scripts/verify_mcp_remote.py     # Smoke-test script for deployed HTTPS /mcp
 │   ├── tests/                           # 11 automated unit & integration tests (pytest + mongomock)
 │   ├── requirements.txt                 # Lean production dependencies for Vercel
 │   ├── requirements-dev.txt             # Local testing & MCP SDK dev dependencies
-│   ├── vercel.json                      # Vercel serverless rewrite config
 │   └── .env.example
 ├── frontend/                            # Next.js 14 Visual Calendar (Vercel Project 2 — NO AI CHATBOT)
 │   ├── src/
