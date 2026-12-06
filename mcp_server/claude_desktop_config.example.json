@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "shared-google-calendar": {
+      "command": "D:\\Shared_Calender\\backend\\.venv\\Scripts\\python.exe",
+      "args": [
+        "D:\\Shared_Calender\\mcp_server\\server.py"
+      ],
+      "env": {
+        "BACKEND_API_URL": "https://your-backend.vercel.app",
+        "MCP_API_KEY": "REPLACE_WITH_USER_A_OR_USER_B_API_KEY",
+        "DEFAULT_TIMEZONE": "Asia/Kolkata"
+      }
+    }
+  }
+}

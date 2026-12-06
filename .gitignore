@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+
+# Node / Next.js
+node_modules/
+.next/
+out/
+dist/
+*.tsbuildinfo
+
+# Environment & Secrets (NEVER commit secrets!)
+.env
+.env.local
+.env.*.local
+backend/.env
+frontend/.env.local
+mcp_server/.env
+credentials.json
+token.json
+client_secret*.json
+
+# Vercel
+.vercel
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
