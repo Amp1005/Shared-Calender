@@ -389,12 +389,34 @@ class CalendarService:
         target_tz = req.timezone or (stored_meta or {}).get("timezone") or self.settings.default_timezone
         canonical_tz, _ = resolve_timezone(target_tz, self.settings.default_timezone)
 
-        existing = self.gateway.get_event(
-            user=user,
-            event_id=event_id,
-            target_timezone=canonical_tz,
-            existing_metadata=stored_meta,
-        )
+        existing: Optional[CalendarEvent] = None
+        existing_events: Optional[list[CalendarEvent]] = None
+
+        # Optimization: when both new start & end are given, fetch the day window once and reuse
+        # the target event from that list if present (saves a full Google Calendar API round-trip!)
+        if req.start and req.end:
+            tentative_start = parse_iso_datetime(req.start, canonical_tz)
+            tentative_end = parse_iso_datetime(req.end, canonical_tz)
+            if tentative_end <= tentative_start:
+                raise ValueError("End time must be strictly after start time.")
+            existing_events = self._fetch_day_window_events(
+                user=user,
+                target_start_utc=tentative_start.astimezone(timezone.utc),
+                target_end_utc=tentative_end.astimezone(timezone.utc),
+                tz_name=canonical_tz,
+            )
+            for candidate in existing_events:
+                if candidate.id == event_id:
+                    existing = candidate
+                    break
+
+        if existing is None:
+            existing = self.gateway.get_event(
+                user=user,
+                event_id=event_id,
+                target_timezone=canonical_tz,
+                existing_metadata=stored_meta,
+            )
         if existing is None:
             raise EventNotFoundError(f"Event '{event_id}' not found on the shared calendar.")
 
@@ -409,12 +431,13 @@ class CalendarService:
 
         source = "mcp" if user.auth_source == "mcp_api_key" else "web"
 
-        existing_events = self._fetch_day_window_events(
-            user=user,
-            target_start_utc=new_start.astimezone(timezone.utc),
-            target_end_utc=new_end.astimezone(timezone.utc),
-            tz_name=canonical_tz,
-        )
+        if existing_events is None:
+            existing_events = self._fetch_day_window_events(
+                user=user,
+                target_start_utc=new_start.astimezone(timezone.utc),
+                target_end_utc=new_end.astimezone(timezone.utc),
+                tz_name=canonical_tz,
+            )
 
         conflict_result = detect_conflicts_and_suggest_alternatives(
             requested_start=new_start.isoformat(),

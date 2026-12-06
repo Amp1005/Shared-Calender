@@ -1,23 +1,28 @@
 from __future__ import annotations
 
+import time
 from datetime import datetime, timezone
 from typing import Any, Optional, Protocol
+from urllib.parse import quote
 
-from google.auth.transport.requests import Request as GoogleAuthRequest
-from google.oauth2.credentials import Credentials
-from googleapiclient.discovery import build
-from googleapiclient.errors import HttpError
+import httpx
 
 from app.config import Settings
 from app.conflict_engine import parse_iso_datetime, resolve_timezone
 from app.database import CalendarDatabase
 from app.models import CalendarEvent, UserIdentity
 
+GOOGLE_CALENDAR_API_BASE = "https://www.googleapis.com/calendar/v3"
 GOOGLE_TOKEN_URI = "https://oauth2.googleapis.com/token"
-CALENDAR_SCOPES = [
-    "https://www.googleapis.com/auth/calendar.events",
-    "https://www.googleapis.com/auth/calendar.readonly",
-]
+
+
+class GoogleCalendarApiError(Exception):
+    """Raised when Google Calendar API returns a non-success HTTP status."""
+
+    def __init__(self, status_code: int, message: str) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.message = message
 
 
 class CalendarGateway(Protocol):
@@ -68,8 +73,26 @@ class CalendarGateway(Protocol):
     def delete_event(self, user: UserIdentity, event_id: str) -> None: ...
 
 
+# Persistent pooled HTTP client for fast keep-alive calls to Google APIs (avoids httplib2 IPv6 stalls)
+_google_http_client: Optional[httpx.Client] = None
+
+# Short-lived in-memory access-token cache: email -> (expires_monotonic, access_token, refresh_token)
+_TOKEN_CACHE: dict[str, tuple[float, str, Optional[str]]] = {}
+_TOKEN_CACHE_TTL_SECONDS = 300.0
+
+
+def _get_google_http_client() -> httpx.Client:
+    global _google_http_client
+    if _google_http_client is None or _google_http_client.is_closed:
+        _google_http_client = httpx.Client(
+            timeout=httpx.Timeout(connect=8.0, read=15.0, write=15.0, pool=8.0),
+            limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
+        )
+    return _google_http_client
+
+
 class GoogleCalendarClient:
-    """Google Calendar API v3 client with per-user OAuth credentials & automatic refresh."""
+    """Fast pooled-HTTP Google Calendar API v3 client with per-user OAuth & automatic refresh."""
 
     def __init__(self, settings: Settings, db: CalendarDatabase) -> None:
         self.settings = settings
@@ -83,19 +106,79 @@ class GoogleCalendarClient:
             )
         return cal_id
 
-    def _build_credentials(self, user: UserIdentity) -> Credentials:
-        stored = self.db.get_user_token(user.email)
-        refresh_token = (stored or {}).get("refresh_token") or None
-        access_token = user.google_access_token or (stored or {}).get("access_token") or None
+    def _refresh_access_token(
+        self,
+        refresh_token: str,
+        persist_email: Optional[str] = None,
+        persist_name: Optional[str] = None,
+    ) -> str:
+        if not self.settings.google_client_id or not self.settings.google_client_secret:
+            raise PermissionError(
+                "GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET must be configured to refresh OAuth tokens."
+            )
 
-        # If this MCP user hasn't signed into the web app yet, fall back to another authorized
-        # shared-calendar user's refresh token or env GOOGLE_REFRESH_TOKEN so MCP still works
-        # while attribution metadata still records `user.email` and `user.name`.
+        client = _get_google_http_client()
+        resp = client.post(
+            GOOGLE_TOKEN_URI,
+            data={
+                "client_id": self.settings.google_client_id,
+                "client_secret": self.settings.google_client_secret,
+                "refresh_token": refresh_token,
+                "grant_type": "refresh_token",
+            },
+        )
+        if resp.status_code != 200:
+            raise PermissionError(
+                f"Failed to refresh Google OAuth token (HTTP {resp.status_code}). "
+                "Please sign in again via the web frontend."
+            )
+
+        payload = resp.json()
+        new_token = str(payload.get("access_token") or "").strip()
+        if not new_token:
+            raise PermissionError("Google OAuth refresh returned no access token.")
+
+        expires_in = int(payload.get("expires_in") or 3600)
+        expires_at = int(time.time()) + expires_in
+        if persist_email:
+            self.db.upsert_user_token(
+                email=persist_email,
+                name=persist_name or persist_email.split("@")[0],
+                access_token=new_token,
+                refresh_token=refresh_token,
+                expires_at=expires_at,
+            )
+        return new_token
+
+    def _resolve_access_token(self, user: UserIdentity, force_refresh: bool = False) -> tuple[str, Optional[str], Optional[str], Optional[str]]:
+        """Return (access_token, refresh_token, token_owner_email, token_owner_name)."""
+        cache_key = user.email.strip().lower()
+        now_mono = time.monotonic()
+
+        # If frontend passed a fresh Google OAuth access token directly, use it immediately
+        if user.google_access_token and not force_refresh:
+            return user.google_access_token, None, cache_key, user.name
+
+        if not force_refresh:
+            cached = _TOKEN_CACHE.get(cache_key)
+            if cached and cached[0] > now_mono and cached[1]:
+                return cached[1], cached[2], cache_key, user.name
+
+        stored = self.db.get_user_token(user.email)
+        token_owner_email = cache_key
+        token_owner_name = user.name
+        refresh_token = (stored or {}).get("refresh_token") or None
+        access_token = (stored or {}).get("access_token") or None
+        expires_at = (stored or {}).get("expires_at")
+
         if not access_token and not refresh_token:
             fallback_doc = self.db.get_any_refresh_token()
             if fallback_doc:
                 refresh_token = fallback_doc.get("refresh_token")
                 access_token = fallback_doc.get("access_token")
+                expires_at = fallback_doc.get("expires_at")
+                token_owner_email = str(fallback_doc.get("email") or cache_key)
+                token_owner_name = str(fallback_doc.get("name") or user.name)
             elif self.settings.google_refresh_token:
                 refresh_token = self.settings.google_refresh_token
 
@@ -106,31 +189,101 @@ class GoogleCalendarClient:
                 "Shared Google Calendar OAuth token can be authorized."
             )
 
-        creds = Credentials(
-            token=access_token,
-            refresh_token=refresh_token,
-            token_uri=GOOGLE_TOKEN_URI,
-            client_id=self.settings.google_client_id or None,
-            client_secret=self.settings.google_client_secret or None,
-            scopes=CALENDAR_SCOPES,
-        )
+        is_expired = bool(expires_at and time.time() >= (int(expires_at) - 60))
+        if refresh_token and (force_refresh or not access_token or is_expired):
+            access_token = self._refresh_access_token(
+                refresh_token=refresh_token,
+                persist_email=token_owner_email if stored or token_owner_email != cache_key else None,
+                persist_name=token_owner_name,
+            )
 
-        # Refresh if we have a refresh_token and either no access_token or expired
-        if refresh_token and (not creds.token or creds.expired):
-            creds.refresh(GoogleAuthRequest())
-            if stored and stored.get("refresh_token") == refresh_token:
-                self.db.upsert_user_token(
-                    email=user.email,
-                    name=user.name,
-                    access_token=creds.token,
-                    refresh_token=refresh_token,
-                )
+        if not access_token:
+            raise PermissionError(f"Unable to obtain a valid Google access token for {user.email}.")
 
-        return creds
+        if len(_TOKEN_CACHE) > 100:
+            _TOKEN_CACHE.clear()
+        _TOKEN_CACHE[cache_key] = (now_mono + _TOKEN_CACHE_TTL_SECONDS, access_token, refresh_token)
+        return access_token, refresh_token, token_owner_email, token_owner_name
 
-    def _service(self, user: UserIdentity) -> Any:
-        creds = self._build_credentials(user)
-        return build("calendar", "v3", credentials=creds, cache_discovery=False)
+    def _google_request(
+        self,
+        user: UserIdentity,
+        method: str,
+        path: str,
+        *,
+        params: Optional[dict[str, Any]] = None,
+        json_body: Optional[dict[str, Any]] = None,
+        allow_404: bool = False,
+    ) -> Optional[dict[str, Any]]:
+        url = f"{GOOGLE_CALENDAR_API_BASE}{path}"
+        client = _get_google_http_client()
+
+        for attempt in range(2):
+            access_token, refresh_token, owner_email, owner_name = self._resolve_access_token(
+                user, force_refresh=(attempt == 1)
+            )
+            resp = client.request(
+                method=method,
+                url=url,
+                headers={
+                    "Authorization": f"Bearer {access_token}",
+                    "Accept": "application/json",
+                },
+                params=params,
+                json=json_body,
+            )
+
+            if resp.status_code == 401 and attempt == 0:
+                _TOKEN_CACHE.pop(user.email.strip().lower(), None)
+                # Try refreshing via stored refresh token if available
+                if not refresh_token:
+                    stored = self.db.get_user_token(user.email) or self.db.get_any_refresh_token()
+                    refresh_token = (stored or {}).get("refresh_token") or self.settings.google_refresh_token
+                    if stored:
+                        owner_email = str(stored.get("email") or owner_email or "")
+                        owner_name = str(stored.get("name") or owner_name or "")
+                if refresh_token:
+                    new_tok = self._refresh_access_token(
+                        refresh_token=refresh_token,
+                        persist_email=owner_email,
+                        persist_name=owner_name,
+                    )
+                    _TOKEN_CACHE[user.email.strip().lower()] = (
+                        time.monotonic() + _TOKEN_CACHE_TTL_SECONDS,
+                        new_tok,
+                        refresh_token,
+                    )
+                    # Retry immediately with refreshed token
+                    resp = client.request(
+                        method=method,
+                        url=url,
+                        headers={
+                            "Authorization": f"Bearer {new_tok}",
+                            "Accept": "application/json",
+                        },
+                        params=params,
+                        json=json_body,
+                    )
+
+            if allow_404 and resp.status_code in (404, 410):
+                return None
+
+            if resp.status_code == 204 or not resp.content:
+                if 200 <= resp.status_code < 300:
+                    return {}
+
+            if 200 <= resp.status_code < 300:
+                return resp.json()
+
+            # Surface Google API error message cleanly
+            try:
+                err_json = resp.json()
+                reason = err_json.get("error", {}).get("message") or resp.text
+            except Exception:
+                reason = resp.text or f"HTTP {resp.status_code}"
+            raise GoogleCalendarApiError(resp.status_code, str(reason))
+
+        raise GoogleCalendarApiError(502, "Google Calendar API request failed.")
 
     def _parse_google_event(
         self,
@@ -185,7 +338,6 @@ class GoogleCalendarClient:
         raw_source = ext_shared.get("app_source") or (stored_meta or {}).get("source") or "google_calendar"
         source = raw_source if raw_source in ("web", "mcp", "google_calendar") else "google_calendar"
 
-        # All-day events default to transparent unless explicitly opaque
         transparency = raw.get("transparency") or ("transparent" if is_all_day else "opaque")
 
         return CalendarEvent(
@@ -205,36 +357,6 @@ class GoogleCalendarClient:
             transparency=transparency,
         )
 
-    def _execute_with_refresh_retry(self, user: UserIdentity, fn: Any) -> Any:
-        try:
-            service = self._service(user)
-            return fn(service)
-        except HttpError as exc:
-            if exc.resp is not None and exc.resp.status == 401:
-                # Try one forced refresh if stored refresh token exists
-                stored = self.db.get_user_token(user.email) or self.db.get_any_refresh_token()
-                refresh_token = (stored or {}).get("refresh_token") or self.settings.google_refresh_token
-                if refresh_token:
-                    creds = Credentials(
-                        token=None,
-                        refresh_token=refresh_token,
-                        token_uri=GOOGLE_TOKEN_URI,
-                        client_id=self.settings.google_client_id or None,
-                        client_secret=self.settings.google_client_secret or None,
-                        scopes=CALENDAR_SCOPES,
-                    )
-                    creds.refresh(GoogleAuthRequest())
-                    if stored and stored.get("email"):
-                        self.db.upsert_user_token(
-                            email=stored["email"],
-                            name=stored.get("name", stored["email"].split("@")[0]),
-                            access_token=creds.token,
-                            refresh_token=refresh_token,
-                        )
-                    service = build("calendar", "v3", credentials=creds, cache_discovery=False)
-                    return fn(service)
-            raise
-
     def list_events(
         self,
         user: UserIdentity,
@@ -243,34 +365,29 @@ class GoogleCalendarClient:
         target_timezone: str,
         existing_metadata: dict[str, dict[str, Any]],
     ) -> list[CalendarEvent]:
-        calendar_id = self._ensure_calendar_id()
+        cal_id = quote(self._ensure_calendar_id(), safe="")
+        items: list[dict[str, Any]] = []
+        page_token: Optional[str] = None
 
-        def _fetch(service: Any) -> list[dict[str, Any]]:
-            items: list[dict[str, Any]] = []
-            page_token: Optional[str] = None
-            while True:
-                resp = (
-                    service.events()
-                    .list(
-                        calendarId=calendar_id,
-                        timeMin=time_min_utc.astimezone(timezone.utc).isoformat(),
-                        timeMax=time_max_utc.astimezone(timezone.utc).isoformat(),
-                        singleEvents=True,
-                        orderBy="startTime",
-                        maxResults=250,
-                        pageToken=page_token,
-                    )
-                    .execute()
-                )
-                items.extend(resp.get("items", []))
-                page_token = resp.get("nextPageToken")
-                if not page_token:
-                    break
-            return items
+        while True:
+            params: dict[str, Any] = {
+                "timeMin": time_min_utc.astimezone(timezone.utc).isoformat(),
+                "timeMax": time_max_utc.astimezone(timezone.utc).isoformat(),
+                "singleEvents": "true",
+                "orderBy": "startTime",
+                "maxResults": 250,
+            }
+            if page_token:
+                params["pageToken"] = page_token
 
-        raw_items = self._execute_with_refresh_retry(user, _fetch)
+            resp = self._google_request(user, "GET", f"/calendars/{cal_id}/events", params=params) or {}
+            items.extend(resp.get("items", []))
+            page_token = resp.get("nextPageToken")
+            if not page_token:
+                break
+
         parsed: list[CalendarEvent] = []
-        for raw in raw_items:
+        for raw in items:
             ev_id = str(raw.get("id", ""))
             ev = self._parse_google_event(raw, target_timezone, existing_metadata.get(ev_id))
             if ev is not None:
@@ -284,18 +401,16 @@ class GoogleCalendarClient:
         target_timezone: str,
         existing_metadata: Optional[dict[str, Any]] = None,
     ) -> Optional[CalendarEvent]:
-        calendar_id = self._ensure_calendar_id()
-
-        def _fetch_one(service: Any) -> dict[str, Any]:
-            return service.events().get(calendarId=calendar_id, eventId=event_id).execute()
-
-        try:
-            raw = self._execute_with_refresh_retry(user, _fetch_one)
-        except HttpError as exc:
-            if exc.resp is not None and exc.resp.status in (404, 410):
-                return None
-            raise
-
+        cal_id = quote(self._ensure_calendar_id(), safe="")
+        ev_id = quote(event_id, safe="")
+        raw = self._google_request(
+            user,
+            "GET",
+            f"/calendars/{cal_id}/events/{ev_id}",
+            allow_404=True,
+        )
+        if raw is None:
+            return None
         return self._parse_google_event(raw, target_timezone, existing_metadata)
 
     def create_event(
@@ -308,7 +423,7 @@ class GoogleCalendarClient:
         description: str,
         source: str,
     ) -> CalendarEvent:
-        calendar_id = self._ensure_calendar_id()
+        cal_id = quote(self._ensure_calendar_id(), safe="")
         canonical_tz, tz = resolve_timezone(tz_name)
         s_local = start_dt.astimezone(tz)
         e_local = end_dt.astimezone(tz)
@@ -327,10 +442,9 @@ class GoogleCalendarClient:
             },
         }
 
-        def _insert(service: Any) -> dict[str, Any]:
-            return service.events().insert(calendarId=calendar_id, body=body).execute()
-
-        created = self._execute_with_refresh_retry(user, _insert)
+        created = self._google_request(user, "POST", f"/calendars/{cal_id}/events", json_body=body)
+        if not created:
+            raise RuntimeError("Google Calendar returned an empty event after creation.")
         parsed = self._parse_google_event(created, canonical_tz)
         if parsed is None:
             raise RuntimeError("Google Calendar returned an empty event after creation.")
@@ -349,7 +463,8 @@ class GoogleCalendarClient:
         existing_owner_email: Optional[str] = None,
         existing_owner_name: Optional[str] = None,
     ) -> CalendarEvent:
-        calendar_id = self._ensure_calendar_id()
+        cal_id = quote(self._ensure_calendar_id(), safe="")
+        ev_id = quote(event_id, safe="")
         canonical_tz, tz = resolve_timezone(tz_name)
         s_local = start_dt.astimezone(tz)
         e_local = end_dt.astimezone(tz)
@@ -373,24 +488,25 @@ class GoogleCalendarClient:
             },
         }
 
-        def _patch(service: Any) -> dict[str, Any]:
-            return service.events().patch(calendarId=calendar_id, eventId=event_id, body=body).execute()
-
-        updated = self._execute_with_refresh_retry(user, _patch)
+        updated = self._google_request(
+            user,
+            "PATCH",
+            f"/calendars/{cal_id}/events/{ev_id}",
+            json_body=body,
+        )
+        if not updated:
+            raise RuntimeError("Google Calendar returned an empty event after update.")
         parsed = self._parse_google_event(updated, canonical_tz)
         if parsed is None:
             raise RuntimeError("Google Calendar returned an empty event after update.")
         return parsed
 
     def delete_event(self, user: UserIdentity, event_id: str) -> None:
-        calendar_id = self._ensure_calendar_id()
-
-        def _delete(service: Any) -> None:
-            service.events().delete(calendarId=calendar_id, eventId=event_id).execute()
-
-        try:
-            self._execute_with_refresh_retry(user, _delete)
-        except HttpError as exc:
-            if exc.resp is not None and exc.resp.status in (404, 410):
-                return
-            raise
+        cal_id = quote(self._ensure_calendar_id(), safe="")
+        ev_id = quote(event_id, safe="")
+        self._google_request(
+            user,
+            "DELETE",
+            f"/calendars/{cal_id}/events/{ev_id}",
+            allow_404=True,
+        )

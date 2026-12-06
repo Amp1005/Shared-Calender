@@ -6,13 +6,12 @@ from typing import Optional
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from googleapiclient.errors import HttpError
 from pymongo.errors import PyMongoError
 
 from app.auth import get_current_user, verify_internal_secret
 from app.config import Settings, get_settings
 from app.database import CalendarDatabase, get_database
-from app.google_calendar import GoogleCalendarClient
+from app.google_calendar import GoogleCalendarApiError, GoogleCalendarClient
 from app.mcp_http import build_mcp_router
 from app.models import (
     CalendarEvent,
@@ -153,10 +152,10 @@ def create_app(service_provider=get_calendar_service) -> FastAPI:
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Preview unavailable until at least one calendar member signs in.",
             ) from exc
-        except HttpError as exc:
+        except GoogleCalendarApiError as exc:
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"Google Calendar API error: {exc._get_reason() if hasattr(exc, '_get_reason') else str(exc)}",
+                detail=f"Google Calendar API error: {exc.message}",
             ) from exc
 
     @app.get("/events", response_model=EventListResponse, tags=["Events"])
@@ -178,10 +177,10 @@ def create_app(service_provider=get_calendar_service) -> FastAPI:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
         except PermissionError as exc:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc)) from exc
-        except HttpError as exc:
+        except GoogleCalendarApiError as exc:
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"Google Calendar API error: {exc._get_reason() if hasattr(exc, '_get_reason') else str(exc)}",
+                detail=f"Google Calendar API error: {exc.message}",
             ) from exc
 
     @app.get("/events/{event_id}", response_model=CalendarEvent, tags=["Events"])
@@ -199,10 +198,10 @@ def create_app(service_provider=get_calendar_service) -> FastAPI:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
         except PermissionError as exc:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc)) from exc
-        except HttpError as exc:
+        except GoogleCalendarApiError as exc:
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"Google Calendar API error: {exc._get_reason() if hasattr(exc, '_get_reason') else str(exc)}",
+                detail=f"Google Calendar API error: {exc.message}",
             ) from exc
 
     @app.post("/events/check-conflicts", response_model=ConflictDetailResponse, tags=["Events"])
@@ -217,10 +216,10 @@ def create_app(service_provider=get_calendar_service) -> FastAPI:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
         except PermissionError as exc:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc)) from exc
-        except HttpError as exc:
+        except GoogleCalendarApiError as exc:
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"Google Calendar API error: {exc._get_reason() if hasattr(exc, '_get_reason') else str(exc)}",
+                detail=f"Google Calendar API error: {exc.message}",
             ) from exc
 
     @app.post(
@@ -245,10 +244,10 @@ def create_app(service_provider=get_calendar_service) -> FastAPI:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
         except PermissionError as exc:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc)) from exc
-        except HttpError as exc:
+        except GoogleCalendarApiError as exc:
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"Google Calendar API error: {exc._get_reason() if hasattr(exc, '_get_reason') else str(exc)}",
+                detail=f"Google Calendar API error: {exc.message}",
             ) from exc
 
     @app.patch("/events/{event_id}", response_model=CalendarEvent, tags=["Events"])
@@ -273,10 +272,10 @@ def create_app(service_provider=get_calendar_service) -> FastAPI:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
         except PermissionError as exc:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc)) from exc
-        except HttpError as exc:
+        except GoogleCalendarApiError as exc:
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"Google Calendar API error: {exc._get_reason() if hasattr(exc, '_get_reason') else str(exc)}",
+                detail=f"Google Calendar API error: {exc.message}",
             ) from exc
 
     @app.delete("/events/{event_id}", response_model=DeleteEventResponse, tags=["Events"])
@@ -293,10 +292,10 @@ def create_app(service_provider=get_calendar_service) -> FastAPI:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
         except PermissionError as exc:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc)) from exc
-        except HttpError as exc:
+        except GoogleCalendarApiError as exc:
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"Google Calendar API error: {exc._get_reason() if hasattr(exc, '_get_reason') else str(exc)}",
+                detail=f"Google Calendar API error: {exc.message}",
             ) from exc
 
     @app.get("/conflicts", response_model=list[ConflictLogEntry], tags=["Audit"])

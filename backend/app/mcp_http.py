@@ -123,11 +123,16 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 },
                 "end_time": {
                     "type": "string",
-                    "description": "Event end in ISO-8601 (e.g. '2026-12-06T16:00:00+05:30').",
+                    "description": "Event end in ISO-8601 (optional; if omitted, duration_minutes is added to start_time).",
+                },
+                "duration_minutes": {
+                    "type": "integer",
+                    "description": "Fallback duration in minutes if end_time is omitted (default 60).",
+                    "default": 60,
                 },
                 "timezone": {
                     "type": "string",
-                    "description": "IANA timezone (default Asia/Kolkata).",
+                    "description": "IANA timezone or alias such as 'Asia/Kolkata' or 'IST' (default Asia/Kolkata).",
                     "default": "Asia/Kolkata",
                 },
                 "description": {
@@ -141,7 +146,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
                     "default": False,
                 },
             },
-            "required": ["title", "start_time", "end_time"],
+            "required": ["title", "start_time"],
         },
     },
     {
@@ -317,10 +322,16 @@ def _execute_tool(
         }
 
     if name == "create_event":
+        start_raw = str(args["start_time"])
+        end_raw = str(args.get("end_time") or "").strip()
+        if not end_raw:
+            dur = max(int(args.get("duration_minutes") or 60), 15)
+            end_raw = (parse_iso_datetime(start_raw, tz_name) + timedelta(minutes=dur)).isoformat()
+
         req = EventCreateRequest(
             title=str(args["title"]),
-            start=str(args["start_time"]),
-            end=str(args["end_time"]),
+            start=start_raw,
+            end=end_raw,
             timezone=tz_name,
             description=str(args.get("description") or ""),
             allow_conflict=bool(args.get("allow_conflict", False)),
